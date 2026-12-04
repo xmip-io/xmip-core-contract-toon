@@ -1,6 +1,6 @@
 # xmip-core-contract-toon
 
-TOON content contract: Token-Oriented Object Notation, well-formed always, conforming to a bound JSON Schema when a Location names one. A technology of [xmip-core-contract](https://github.com/IlleNilsson/xmip-core-contract).
+TOON content contract: Token-Oriented Object Notation, well-formed always, conforming to a bound JSON Schema when a Location names one. A technology of [xmip-core-contract](https://github.com/xmip-io/xmip-core-contract).
 
 ## The declaration
 
@@ -21,4 +21,4 @@ holds that the declaration builds nothing the contract capability does not.
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
