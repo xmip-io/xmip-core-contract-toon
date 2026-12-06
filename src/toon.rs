@@ -59,6 +59,14 @@ pub(crate) fn fail(line: Line<'_>, offset: usize, message: impl Into<String>) ->
     }
 }
 
+/// `Ok` while `depth`, the level a nested object or array opens at `line`,
+/// is within the estate's depth (`codec::depth`). Every level is a call
+/// deeper, and how deep a document indents is the sender's to choose: past
+/// the depth it is refused, never read until the stack ends.
+fn nested(depth: usize, line: Line<'_>) -> Result<(), Malformed> {
+    codec::depth::within(depth, "a TOON document").map_err(|refused| fail(line, 0, refused.message))
+}
+
 /// Read a TOON document. An empty document is an empty object.
 ///
 /// # Errors
@@ -214,6 +222,9 @@ impl<'a> Parser<'a, '_> {
 
     /// The fields at `depth`, until the indentation goes back out.
     fn object(&mut self, depth: usize) -> Result<Map<String, Value>, Malformed> {
+        if let Some(line) = self.peek() {
+            nested(depth, line)?;
+        }
         let mut object = Map::new();
         while let Some(line) = self.peek() {
             if line.depth < depth {
@@ -262,6 +273,7 @@ impl<'a> Parser<'a, '_> {
         line: Line<'a>,
         item_depth: usize,
     ) -> Result<Value, Malformed> {
+        nested(item_depth, line)?;
         let short = |found: usize| {
             fail(
                 line,
@@ -368,6 +380,55 @@ mod tests {
             let refused = parse(&text).expect_err("short");
             assert!(refused.message.contains("1 found"), "{}", refused.message);
         }
+    }
+
+    /// An object `levels` lines deep, each field the one before's only one.
+    fn objects(levels: usize) -> String {
+        let mut text = String::new();
+        for level in 0..levels {
+            text.push_str(&"  ".repeat(level));
+            text.push_str("a:\n");
+        }
+        text
+    }
+
+    /// A root list holding a list in each item `levels` lines deep, the
+    /// last one's value inline.
+    fn lists(levels: usize) -> String {
+        let mut text = "[1]:\n".to_string();
+        for level in 1..=levels {
+            text.push_str(&"  ".repeat(level));
+            text.push_str(if level == levels {
+                "- [1]: x\n"
+            } else {
+                "- [1]:\n"
+            });
+        }
+        text
+    }
+
+    #[test]
+    fn nesting_past_the_estates_depth_is_refused_with_its_line() {
+        let deepest = codec::depth::MAX_DEPTH;
+        // An object in an object, and a list in a list, as deep as Xmip
+        // reads: level 64 is the last read.
+        let read = parse(&objects(deepest + 1)).expect("as deep as Xmip reads");
+        assert!(read.pointer(&"/a".repeat(deepest + 1)).is_some());
+        parse(&lists(deepest - 1)).expect("as deep as Xmip reads");
+
+        // A sender indenting a level more than that: each level was a call
+        // deeper, until the node's stack ran out.
+        let said = "a TOON document nests past the 64 levels Xmip reads";
+        let refused = parse(&objects(deepest + 2)).expect_err("too deep");
+        assert_eq!(
+            (refused.message.as_str(), refused.line),
+            (said, deepest + 2)
+        );
+        let refused = parse(&lists(deepest)).expect_err("too deep");
+        assert_eq!(
+            (refused.message.as_str(), refused.line),
+            (said, deepest + 1)
+        );
     }
 
     #[test]
