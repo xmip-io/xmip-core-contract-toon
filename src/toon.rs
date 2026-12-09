@@ -17,7 +17,7 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use crate::token::{is_field, key, primitive, split, unescape};
+use crate::token::{before, is_field, key, offset_of, primitive, split, unescape};
 
 /// Where a document stopped being TOON, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +54,7 @@ pub(crate) struct Line<'a> {
 pub(crate) fn fail(line: Line<'_>, offset: usize, message: impl Into<String>) -> Malformed {
     Malformed {
         line: line.number,
-        column: line.column + offset,
+        column: line.column.saturating_add(offset),
         message: message.into(),
     }
 }
@@ -86,34 +86,29 @@ pub fn parse(text: &str) -> Result<Value, Malformed> {
 
 fn lines(text: &str) -> Result<Vec<Line<'_>>, Malformed> {
     let mut out = Vec::new();
-    for (index, raw) in text.lines().enumerate() {
-        let number = index + 1;
+    for (number, raw) in (1usize..).zip(text.lines()) {
         if raw.trim().is_empty() {
             continue;
         }
-        let indent = raw.len() - raw.trim_start_matches(' ').len();
-        let rest = raw[indent..].trim_end();
-        let at = |column: usize, message: &str| Malformed {
+        let indented = raw.trim_start_matches(' ');
+        let indent = offset_of(raw, indented);
+        let rest = indented.trim_end();
+        let column = indent.saturating_add(1);
+        let at = |message: &str| Malformed {
             line: number,
             column,
             message: message.to_string(),
         };
         if rest.starts_with('\t') {
-            return Err(at(
-                indent + 1,
-                "a tab in the indentation; TOON indents with spaces",
-            ));
+            return Err(at("a tab in the indentation; TOON indents with spaces"));
         }
-        if indent % 2 != 0 {
-            return Err(at(
-                indent + 1,
-                "the indentation is not a multiple of two spaces",
-            ));
+        if !indent.is_multiple_of(2) {
+            return Err(at("the indentation is not a multiple of two spaces"));
         }
         out.push(Line {
             number,
             depth: indent / 2,
-            column: indent + 1,
+            column,
             text: rest,
         });
     }
@@ -138,27 +133,36 @@ impl Header {
         let inner = text
             .strip_prefix('[')
             .ok_or_else(|| fail(line, offset, "expected ["))?;
-        let inner = inner.strip_prefix('#').unwrap_or(inner);
-        let digits = inner.len() - inner.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        let count: usize = inner[..digits]
-            .parse()
-            .map_err(|_| fail(line, offset + 1, "expected the array's length"))?;
-        let rest = &inner[digits..];
+        let inner = inner.trim_prefix('#');
+        let rest = inner.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = before(inner, rest);
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "no digits or too many, the refusal is the same: no length it can hold"
+        )]
+        let count: usize = digits.parse().map_err(|_| {
+            fail(
+                line,
+                offset.saturating_add(1),
+                "expected the array's length",
+            )
+        })?;
         let (delimiter, rest) = ['\t', '|']
             .into_iter()
             .find_map(|delimiter| Some((delimiter, rest.strip_prefix(delimiter)?)))
             .unwrap_or((',', rest));
-        let mut rest = rest
-            .strip_prefix(']')
-            .ok_or_else(|| fail(line, offset + digits + 1, "expected ] after the length"))?;
+        let mut rest = rest.strip_prefix(']').ok_or_else(|| {
+            let at = offset.saturating_add(digits.len()).saturating_add(1);
+            fail(line, at, "expected ] after the length")
+        })?;
         let mut fields = None;
         if let Some(inside) = rest.strip_prefix('{') {
-            let close = inside
-                .find('}')
+            let (names, after) = inside
+                .split_once('}')
                 .ok_or_else(|| fail(line, offset, "the field list is not closed with }"))?;
             // A quoted name with an escape TOON does not know is kept as
             // written, quotes and all.
-            let names = inside[..close]
+            let names = names
                 .split(delimiter)
                 .map(str::trim)
                 .map(|name| {
@@ -168,7 +172,7 @@ impl Header {
                 })
                 .collect();
             fields = Some(names);
-            rest = &inside[close + 1..];
+            rest = after;
         }
         let rest = rest
             .strip_prefix(':')
@@ -198,6 +202,11 @@ impl<'a> Parser<'a, '_> {
         self.peek().filter(|line| line.depth == depth)
     }
 
+    /// Past the line the parser is on.
+    const fn skip(&mut self) {
+        self.at = self.at.saturating_add(1);
+    }
+
     /// Room for `count` items, one a line, but never more than the lines
     /// left: the count is the text's to claim, not to allocate by.
     fn room<T>(&self, count: usize) -> Vec<T> {
@@ -212,14 +221,14 @@ impl<'a> Parser<'a, '_> {
             return Err(fail(first, 0, "the document starts indented"));
         }
         if first.text.starts_with('[') {
-            self.at += 1;
+            self.skip();
             let (header, inline) = Header::parse(first.text, first, 0)?;
             return self.array(&header, inline, first, 1);
         }
         if is_field(first.text) {
             return self.object(0).map(Value::Object);
         }
-        self.at += 1;
+        self.skip();
         if let Some(extra) = self.peek() {
             return Err(fail(extra, 0, "a root value takes one line"));
         }
@@ -239,8 +248,8 @@ impl<'a> Parser<'a, '_> {
             if line.depth > depth {
                 return Err(fail(line, 0, "unexpected indentation"));
             }
-            self.at += 1;
-            let (key, value) = self.field(line.text, line, depth + 1)?;
+            self.skip();
+            let (key, value) = self.field(line.text, line, depth.saturating_add(1))?;
             object.insert(key, value);
         }
         Ok(object)
@@ -254,12 +263,12 @@ impl<'a> Parser<'a, '_> {
         child_depth: usize,
     ) -> Result<(String, Value), Malformed> {
         let (key, after) = key(text, line)?;
-        let offset = text.len() - after.len();
         if after.starts_with('[') {
-            let (header, inline) = Header::parse(after, line, offset)?;
+            let (header, inline) = Header::parse(after, line, offset_of(text, after))?;
             return Ok((key, self.array(&header, inline, line, child_depth)?));
         }
-        let rest = after[1..].trim();
+        // What follows the key opens with `:`.
+        let rest = after.trim_prefix(':').trim();
         if rest.is_empty() {
             let nested = match self.peek() {
                 Some(next) if next.depth >= child_depth => self.object(child_depth)?,
@@ -267,7 +276,7 @@ impl<'a> Parser<'a, '_> {
             };
             return Ok((key, Value::Object(nested)));
         }
-        Ok((key, primitive(rest, line, text.len() - rest.len())?))
+        Ok((key, primitive(rest, line, offset_of(text, rest))?))
     }
 
     /// The array a header declares: a table's rows or a list's items at
@@ -294,7 +303,7 @@ impl<'a> Parser<'a, '_> {
             let mut rows = self.room(header.count);
             for _ in 0..header.count {
                 let row = self.peek_at(item_depth).ok_or_else(|| short(rows.len()))?;
-                self.at += 1;
+                self.skip();
                 let values = split(row.text, header.delimiter, row)?;
                 if values.len() != fields.len() {
                     return Err(fail(
@@ -321,13 +330,14 @@ impl<'a> Parser<'a, '_> {
         let mut items = self.room(header.count);
         for _ in 0..header.count {
             let item = self.peek_at(item_depth).ok_or_else(|| short(items.len()))?;
-            self.at += 1;
+            self.skip();
             let body = item
                 .text
                 .strip_prefix('-')
-                .ok_or_else(|| fail(item, 0, "a list item starts with -"))?;
-            let offset = item.text.len() - body.trim_start().len();
-            items.push(self.item(body.trim_start(), item, offset, item_depth + 1)?);
+                .ok_or_else(|| fail(item, 0, "a list item starts with -"))?
+                .trim_start();
+            let offset = offset_of(item.text, body);
+            items.push(self.item(body, item, offset, item_depth.saturating_add(1))?);
         }
         self.closed(items, item_depth)
     }
@@ -359,7 +369,7 @@ impl<'a> Parser<'a, '_> {
             return self.array(&header, inline, line, fields_depth);
         }
         if is_field(body) {
-            let (key, value) = self.field(body, line, fields_depth + 1)?;
+            let (key, value) = self.field(body, line, fields_depth.saturating_add(1))?;
             let mut object = Map::new();
             object.insert(key, value);
             if self.peek().is_some_and(|next| next.depth >= fields_depth) {

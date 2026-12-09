@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// A Party's Stream is read here, so no count or index taken from it wraps or
+// panics; the tests' own made-up input is left to them.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! The TOON content contract — a technology of `xmip-core-contract`.
 //!
@@ -148,18 +154,17 @@ fn looks_like_toon(text: &str) -> bool {
     let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
         return false;
     };
-    let Some(open) = line.find('[') else {
+    let Some((count, after)) = line
+        .split_once('[')
+        .and_then(|(_, header)| header.split_once(']'))
+    else {
         return false;
     };
-    let Some(close) = line[open..].find(']') else {
-        return false;
-    };
-    let count = line[open + 1..open + close].trim_start_matches('#');
+    let count = count.trim_start_matches('#');
     let count = count.trim_end_matches(['\t', '|']);
     if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    let after = &line[open + close + 1..];
     let after = after
         .strip_prefix('{')
         .and_then(|fields| fields.split_once('}'))
