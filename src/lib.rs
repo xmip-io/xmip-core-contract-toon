@@ -44,6 +44,7 @@ const REPRESENTATION: &str = "application/toon";
 
 /// The TOON contract, bare or bound to a JSON Schema.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct Toon {
     descriptor: ContractDescriptor,
     schema: Option<Schema>,
@@ -55,7 +56,7 @@ impl Toon {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            descriptor: descriptor("toon"),
+            descriptor: descriptor("toon".to_string()),
             schema: None,
         }
     }
@@ -69,7 +70,7 @@ impl Toon {
     pub fn with_schema(schema: &Value) -> Result<Self, ContractError> {
         let schema = Schema::compile(schema)?;
         Ok(Self {
-            descriptor: descriptor(&format!("toon:{}", schema.name())),
+            descriptor: descriptor(format!("toon:{}", schema.name())),
             schema: Some(schema),
         })
     }
@@ -89,9 +90,9 @@ impl Default for Toon {
 }
 
 #[cfg(feature = "default")]
-fn descriptor(id: &str) -> ContractDescriptor {
+fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
-        id: ContractId(id.to_string()),
+        id: ContractId(id),
         version: "1".to_string(),
         representation: REPRESENTATION.to_string(),
     }
@@ -111,9 +112,8 @@ impl Contract for Toon {
     }
 
     fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
-        let text = contract::text(stream)?.map_err(|error| ContractError {
-            message: format!("not UTF-8 text: {error}"),
-        })?;
+        let text = contract::text(stream)?
+            .map_err(|error| ContractError::new(format!("not UTF-8 text: {error}")))?;
         let instance = match parse(text) {
             Ok(instance) => instance,
             Err(malformed) => {
@@ -134,7 +134,7 @@ impl Contract for Toon {
 
 #[cfg(feature = "default")]
 fn is_toon_media_type(media_type: &str) -> bool {
-    let essence = media_type.split(';').next().unwrap_or("").trim();
+    let essence = contract::media::essence(media_type);
     essence.eq_ignore_ascii_case("application/toon")
         || essence.eq_ignore_ascii_case("text/toon")
         || essence.ends_with("+toon")
@@ -170,6 +170,7 @@ fn looks_like_toon(text: &str) -> bool {
 /// Loads the contract a Location names: `toon` or an empty reference is the
 /// bare contract, anything else is the path of a JSON Schema file.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct ToonFactory;
 
 #[cfg(feature = "default")]
@@ -187,11 +188,11 @@ impl ContractFactory for ToonFactory {
         if reference.is_empty() || reference == self.technology() {
             return Ok(Box::new(Toon::new()));
         }
-        let bytes = std::fs::read(reference).map_err(|error| ContractError {
-            message: format!("cannot read schema {reference}: {error}"),
+        let bytes = std::fs::read(reference).map_err(|error| {
+            ContractError::new(format!("cannot read schema {reference}: {error}"))
         })?;
-        let schema = serde_json::from_slice::<Value>(&bytes).map_err(|error| ContractError {
-            message: format!("schema {reference} is not valid JSON: {error}"),
+        let schema = serde_json::from_slice::<Value>(&bytes).map_err(|error| {
+            ContractError::new(format!("schema {reference} is not valid JSON: {error}"))
         })?;
         Ok(Box::new(Toon::with_schema(&schema)?))
     }
@@ -235,11 +236,13 @@ mod tests {
         let bare = Toon::new();
         assert!(!bare.is_bound());
         assert_eq!(bare.descriptor().id.0, "toon");
-        let held = bare.validate(&stream(ORDER, None)).expect("validates");
+        let held = bare
+            .validate(&stream(ORDER, None))
+            .expect("the Stream should be judged");
         assert!(held.valid, "{:?}", held.issues);
         let ragged = bare
             .validate(&stream("lines[2]{sku,qty}:\n  X,2\n  Y", None))
-            .expect("validates");
+            .expect("the Stream should be judged");
         assert!(!ragged.valid);
         assert_eq!(ragged.issues[0].code, "malformed");
         assert_eq!(ragged.issues[0].path.as_deref(), Some("line 3 column 3"));
@@ -253,17 +256,19 @@ mod tests {
 
     #[test]
     fn the_bound_contract_holds_a_conforming_order_and_names_every_departure() {
-        let bound = Toon::with_schema(&order_schema()).expect("a schema");
+        let bound = Toon::with_schema(&order_schema()).expect("the schema should compile");
         assert!(bound.is_bound());
         assert_eq!(bound.descriptor().id.0, "toon:order");
-        let held = bound.validate(&stream(ORDER, None)).expect("validates");
+        let held = bound
+            .validate(&stream(ORDER, None))
+            .expect("the Stream should be judged");
         assert!(held.valid, "{:?}", held.issues);
         let departed = bound
             .validate(&stream(
                 "id: \"\"\nlines[1]{sku,qty}:\n  1,0\nextra: true",
                 None,
             ))
-            .expect("validates");
+            .expect("the Stream should be judged");
         assert!(!departed.valid);
         let paths: Vec<&str> = departed
             .issues
@@ -280,7 +285,10 @@ mod tests {
     #[test]
     fn identifies_by_media_type_or_by_an_array_header() {
         let bare = Toon::new();
-        let is = |text: &str, media: Option<&str>| bare.identify(&stream(text, media)).expect("ok");
+        let is = |text: &str, media: Option<&str>| {
+            bare.identify(&stream(text, media))
+                .expect("the Stream should be looked at")
+        };
         assert!(is("x", Some("application/toon")));
         assert!(is("x", Some("text/toon; charset=utf-8")));
         assert!(!is("a[1]: b", Some("application/yaml")));
@@ -297,21 +305,43 @@ mod tests {
     fn the_factory_loads_bare_and_bound() {
         let factory = ToonFactory;
         assert_eq!(factory.technology(), "toon");
-        assert_eq!(factory.load("").expect("bare").descriptor().id.0, "toon");
         assert_eq!(
-            factory.load("toon").expect("bare").descriptor().id.0,
+            factory
+                .load("")
+                .expect("an empty reference should load the bare contract")
+                .descriptor()
+                .id
+                .0,
+            "toon"
+        );
+        assert_eq!(
+            factory
+                .load("toon")
+                .expect("the technology's name should load the bare contract")
+                .descriptor()
+                .id
+                .0,
             "toon"
         );
         let dir = file::temporary::Folder::new("contract-toon");
         let file = dir.join("order.schema.json");
-        std::fs::write(&file, order_schema().to_string()).expect("write schema");
-        let bound = factory.load(file.to_str().expect("path")).expect("bound");
+        std::fs::write(&file, order_schema().to_string())
+            .expect("the schema file should be written");
+        let bound = factory
+            .load(file.to_str().expect("the temporary path should be UTF-8"))
+            .expect("the reference should open the bound contract");
         assert_eq!(bound.descriptor().id.0, "toon:order");
-        let held = bound.validate(&stream(ORDER, None)).expect("validates");
+        let held = bound
+            .validate(&stream(ORDER, None))
+            .expect("the Stream should be judged");
         assert!(held.valid, "{:?}", held.issues);
         assert!(
             factory
-                .load(dir.join("missing.json").to_str().expect("path"))
+                .load(
+                    dir.join("missing.json")
+                        .to_str()
+                        .expect("the temporary path should be UTF-8")
+                )
                 .is_err()
         );
     }
@@ -328,7 +358,7 @@ mod tests {
                 &[given("reference", "/no/such/order.json")],
             )
             .err()
-            .expect("an unread file is refused");
+            .expect("an unread file should be refused");
         assert!(
             unread.message.contains("/no/such/order.json"),
             "{}",
@@ -337,7 +367,7 @@ mod tests {
         let refused = ToonFactory
             .open(Applies::Send, &[given("unheard_of", "x")])
             .err()
-            .expect("an unknown setting is refused");
+            .expect("an unknown setting should be refused");
         assert!(
             refused.message.contains("unheard_of"),
             "{}",

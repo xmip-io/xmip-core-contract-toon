@@ -12,7 +12,7 @@ pub(crate) fn key<'a>(text: &'a str, line: Line<'_>) -> Result<(String, &'a str)
     if text.starts_with('"') {
         let end =
             closing_quote(text).ok_or_else(|| fail(line, 0, "the key's quote never closes"))?;
-        let key = unquote(&text[..=end]).map_err(|message| fail(line, 0, message))?;
+        let key = unescape(&text[1..end], line, 0)?;
         let after = &text[end + 1..];
         return if after.starts_with([':', '[']) {
             Ok((key, after))
@@ -51,27 +51,31 @@ pub(crate) fn closing_quote(text: &str) -> Option<usize> {
     None
 }
 
-/// The text of a quoted string, escapes resolved.
-pub(crate) fn unquote(quoted: &str) -> Result<String, String> {
-    let inner = quoted
-        .strip_circumfix('"', '"')
-        .ok_or_else(|| "expected a quoted string".to_string())?;
+/// The text of a quoted string, `inner` being what lies between its quotes,
+/// escapes resolved: each run up to a backslash is copied whole.
+///
+/// # Errors
+/// An escape TOON does not know, placed at `offset` on `line`.
+pub(crate) fn unescape(inner: &str, line: Line<'_>, offset: usize) -> Result<String, Malformed> {
     let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(character) = chars.next() {
-        if character != '\\' {
-            out.push(character);
-            continue;
-        }
+    let mut rest = inner;
+    while let Some((run, escaped)) = rest.split_once('\\') {
+        out.push_str(run);
+        let mut chars = escaped.chars();
         out.push(match chars.next() {
             Some('"') => '"',
             Some('\\') => '\\',
             Some('n') => '\n',
             Some('r') => '\r',
             Some('t') => '\t',
-            other => return Err(format!("unknown escape \\{}", other.unwrap_or(' '))),
+            other => {
+                let message = format!("unknown escape \\{}", other.unwrap_or(' '));
+                return Err(fail(line, offset, message));
+            }
         });
+        rest = chars.as_str();
     }
+    out.push_str(rest);
     Ok(out)
 }
 
@@ -87,9 +91,7 @@ pub(crate) fn primitive(text: &str, line: Line<'_>, offset: usize) -> Result<Val
                 "content after the closing quote",
             ));
         }
-        return unquote(&text[..=end])
-            .map(Value::String)
-            .map_err(|message| fail(line, offset, message));
+        return unescape(&text[1..end], line, offset).map(Value::String);
     }
     Ok(match text {
         "null" => Value::Null,
