@@ -17,7 +17,7 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use crate::token::{is_field, key, primitive, split, unquote};
+use crate::token::{before, is_field, key, offset_of, primitive, split, unescape};
 
 /// Where a document stopped being TOON, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +54,7 @@ pub(crate) struct Line<'a> {
 pub(crate) fn fail(line: Line<'_>, offset: usize, message: impl Into<String>) -> Malformed {
     Malformed {
         line: line.number,
-        column: line.column + offset,
+        column: line.column.saturating_add(offset),
         message: message.into(),
     }
 }
@@ -86,34 +86,29 @@ pub fn parse(text: &str) -> Result<Value, Malformed> {
 
 fn lines(text: &str) -> Result<Vec<Line<'_>>, Malformed> {
     let mut out = Vec::new();
-    for (index, raw) in text.lines().enumerate() {
-        let number = index + 1;
+    for (number, raw) in (1usize..).zip(text.lines()) {
         if raw.trim().is_empty() {
             continue;
         }
-        let indent = raw.len() - raw.trim_start_matches(' ').len();
-        let rest = raw[indent..].trim_end();
-        let at = |column: usize, message: &str| Malformed {
+        let indented = raw.trim_start_matches(' ');
+        let indent = offset_of(raw, indented);
+        let rest = indented.trim_end();
+        let column = indent.saturating_add(1);
+        let at = |message: &str| Malformed {
             line: number,
             column,
             message: message.to_string(),
         };
         if rest.starts_with('\t') {
-            return Err(at(
-                indent + 1,
-                "a tab in the indentation; TOON indents with spaces",
-            ));
+            return Err(at("a tab in the indentation; TOON indents with spaces"));
         }
-        if indent % 2 != 0 {
-            return Err(at(
-                indent + 1,
-                "the indentation is not a multiple of two spaces",
-            ));
+        if !indent.is_multiple_of(2) {
+            return Err(at("the indentation is not a multiple of two spaces"));
         }
         out.push(Line {
             number,
             depth: indent / 2,
-            column: indent + 1,
+            column,
             text: rest,
         });
     }
@@ -138,31 +133,46 @@ impl Header {
         let inner = text
             .strip_prefix('[')
             .ok_or_else(|| fail(line, offset, "expected ["))?;
-        let inner = inner.strip_prefix('#').unwrap_or(inner);
-        let digits = inner.len() - inner.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        let count: usize = inner[..digits]
-            .parse()
-            .map_err(|_| fail(line, offset + 1, "expected the array's length"))?;
-        let mut rest = &inner[digits..];
-        let mut delimiter = ',';
-        if let Some(after) = rest.strip_prefix(['\t', '|']) {
-            delimiter = rest.chars().next().unwrap_or(',');
-            rest = after;
-        }
-        let mut rest = rest
-            .strip_prefix(']')
-            .ok_or_else(|| fail(line, offset + digits + 1, "expected ] after the length"))?;
+        let inner = inner.trim_prefix('#');
+        let rest = inner.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = before(inner, rest);
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "no digits or too many, the refusal is the same: no length it can hold"
+        )]
+        let count: usize = digits.parse().map_err(|_| {
+            fail(
+                line,
+                offset.saturating_add(1),
+                "expected the array's length",
+            )
+        })?;
+        let (delimiter, rest) = ['\t', '|']
+            .into_iter()
+            .find_map(|delimiter| Some((delimiter, rest.strip_prefix(delimiter)?)))
+            .unwrap_or((',', rest));
+        let mut rest = rest.strip_prefix(']').ok_or_else(|| {
+            let at = offset.saturating_add(digits.len()).saturating_add(1);
+            fail(line, at, "expected ] after the length")
+        })?;
         let mut fields = None;
         if let Some(inside) = rest.strip_prefix('{') {
-            let close = inside
-                .find('}')
+            let (names, after) = inside
+                .split_once('}')
                 .ok_or_else(|| fail(line, offset, "the field list is not closed with }"))?;
-            let names = inside[..close]
+            // A quoted name with an escape TOON does not know is kept as
+            // written, quotes and all.
+            let names = names
                 .split(delimiter)
-                .map(|name| unquote(name.trim()).unwrap_or_else(|_| name.trim().to_string()))
+                .map(str::trim)
+                .map(|name| {
+                    name.strip_circumfix('"', '"')
+                        .and_then(|inner| unescape(inner, line, offset).ok())
+                        .unwrap_or_else(|| name.to_string())
+                })
                 .collect();
             fields = Some(names);
-            rest = &inside[close + 1..];
+            rest = after;
         }
         let rest = rest
             .strip_prefix(':')
@@ -192,6 +202,11 @@ impl<'a> Parser<'a, '_> {
         self.peek().filter(|line| line.depth == depth)
     }
 
+    /// Past the line the parser is on.
+    const fn skip(&mut self) {
+        self.at = self.at.saturating_add(1);
+    }
+
     /// Room for `count` items, one a line, but never more than the lines
     /// left: the count is the text's to claim, not to allocate by.
     fn room<T>(&self, count: usize) -> Vec<T> {
@@ -206,14 +221,14 @@ impl<'a> Parser<'a, '_> {
             return Err(fail(first, 0, "the document starts indented"));
         }
         if first.text.starts_with('[') {
-            self.at += 1;
+            self.skip();
             let (header, inline) = Header::parse(first.text, first, 0)?;
             return self.array(&header, inline, first, 1);
         }
         if is_field(first.text) {
             return self.object(0).map(Value::Object);
         }
-        self.at += 1;
+        self.skip();
         if let Some(extra) = self.peek() {
             return Err(fail(extra, 0, "a root value takes one line"));
         }
@@ -233,8 +248,8 @@ impl<'a> Parser<'a, '_> {
             if line.depth > depth {
                 return Err(fail(line, 0, "unexpected indentation"));
             }
-            self.at += 1;
-            let (key, value) = self.field(line.text, line, depth + 1)?;
+            self.skip();
+            let (key, value) = self.field(line.text, line, depth.saturating_add(1))?;
             object.insert(key, value);
         }
         Ok(object)
@@ -248,12 +263,12 @@ impl<'a> Parser<'a, '_> {
         child_depth: usize,
     ) -> Result<(String, Value), Malformed> {
         let (key, after) = key(text, line)?;
-        let offset = text.len() - after.len();
         if after.starts_with('[') {
-            let (header, inline) = Header::parse(after, line, offset)?;
+            let (header, inline) = Header::parse(after, line, offset_of(text, after))?;
             return Ok((key, self.array(&header, inline, line, child_depth)?));
         }
-        let rest = after[1..].trim();
+        // What follows the key opens with `:`.
+        let rest = after.trim_prefix(':').trim();
         if rest.is_empty() {
             let nested = match self.peek() {
                 Some(next) if next.depth >= child_depth => self.object(child_depth)?,
@@ -261,7 +276,7 @@ impl<'a> Parser<'a, '_> {
             };
             return Ok((key, Value::Object(nested)));
         }
-        Ok((key, primitive(rest, line, text.len() - rest.len())?))
+        Ok((key, primitive(rest, line, offset_of(text, rest))?))
     }
 
     /// The array a header declares: a table's rows or a list's items at
@@ -288,7 +303,7 @@ impl<'a> Parser<'a, '_> {
             let mut rows = self.room(header.count);
             for _ in 0..header.count {
                 let row = self.peek_at(item_depth).ok_or_else(|| short(rows.len()))?;
-                self.at += 1;
+                self.skip();
                 let values = split(row.text, header.delimiter, row)?;
                 if values.len() != fields.len() {
                     return Err(fail(
@@ -315,13 +330,14 @@ impl<'a> Parser<'a, '_> {
         let mut items = self.room(header.count);
         for _ in 0..header.count {
             let item = self.peek_at(item_depth).ok_or_else(|| short(items.len()))?;
-            self.at += 1;
+            self.skip();
             let body = item
                 .text
                 .strip_prefix('-')
-                .ok_or_else(|| fail(item, 0, "a list item starts with -"))?;
-            let offset = item.text.len() - body.trim_start().len();
-            items.push(self.item(body.trim_start(), item, offset, item_depth + 1)?);
+                .ok_or_else(|| fail(item, 0, "a list item starts with -"))?
+                .trim_start();
+            let offset = offset_of(item.text, body);
+            items.push(self.item(body, item, offset, item_depth.saturating_add(1))?);
         }
         self.closed(items, item_depth)
     }
@@ -353,7 +369,7 @@ impl<'a> Parser<'a, '_> {
             return self.array(&header, inline, line, fields_depth);
         }
         if is_field(body) {
-            let (key, value) = self.field(body, line, fields_depth + 1)?;
+            let (key, value) = self.field(body, line, fields_depth.saturating_add(1))?;
             let mut object = Map::new();
             object.insert(key, value);
             if self.peek().is_some_and(|next| next.depth >= fields_depth) {
@@ -377,7 +393,7 @@ mod tests {
             format!("items[{huge}]:\n  - 1"),
             format!("items[{huge}]{{id}}:\n  1"),
         ] {
-            let refused = parse(&text).expect_err("short");
+            let refused = parse(&text).expect_err("a count past the lines should be refused");
             assert!(refused.message.contains("1 found"), "{}", refused.message);
         }
     }
@@ -412,19 +428,22 @@ mod tests {
         let deepest = codec::depth::MAX_DEPTH;
         // An object in an object, and a list in a list, as deep as Xmip
         // reads: level 64 is the last read.
-        let read = parse(&objects(deepest + 1)).expect("as deep as Xmip reads");
+        let read =
+            parse(&objects(deepest + 1)).expect("a document as deep as Xmip reads should parse");
         assert!(read.pointer(&"/a".repeat(deepest + 1)).is_some());
-        parse(&lists(deepest - 1)).expect("as deep as Xmip reads");
+        parse(&lists(deepest - 1)).expect("a document as deep as Xmip reads should parse");
 
         // A sender indenting a level more than that: each level was a call
         // deeper, until the node's stack ran out.
         let said = "a TOON document nests past the 64 levels Xmip reads";
-        let refused = parse(&objects(deepest + 2)).expect_err("too deep");
+        let refused =
+            parse(&objects(deepest + 2)).expect_err("a document past the depth should be refused");
         assert_eq!(
             (refused.message.as_str(), refused.line),
             (said, deepest + 2)
         );
-        let refused = parse(&lists(deepest)).expect_err("too deep");
+        let refused =
+            parse(&lists(deepest)).expect_err("a document past the depth should be refused");
         assert_eq!(
             (refused.message.as_str(), refused.line),
             (said, deepest + 1)
@@ -434,7 +453,7 @@ mod tests {
     #[test]
     fn a_table_parses_to_one_object_per_row_with_the_header_fields() {
         let text = "items[2]{id,name,price}:\n  1,Widget,9.5\n  2,\"Gadget, large\",12\ntotal: 2";
-        let value = parse(text).expect("toon");
+        let value = parse(text).expect("the document should parse");
         assert_eq!(
             value,
             json!({
@@ -450,9 +469,9 @@ mod tests {
     #[test]
     fn objects_nest_by_indentation_and_arrays_are_inline_or_listed() {
         let text = "service:\n  name: edge\n  tags[3]: a,b,c\n  empty[0]:\n  none:\nitems[3]:\n  \
-                    - 1\n  - name: x\n    kind: y\n  - [2|]: p|q\nnote: \"quoted: yes\"\nflag: true\n\
-                    nothing: null\nnegative: -1.5e3";
-        let value = parse(text).expect("toon");
+                    - 1\n  - name: x\n    kind: y\n  - [2|]: p|q\n\
+                    note: \"quoted: yes\"\nflag: true\nnothing: null\nnegative: -1.5e3";
+        let value = parse(text).expect("the document should parse");
         assert_eq!(
             value,
             json!({
@@ -464,18 +483,28 @@ mod tests {
                 "negative": -1500.0
             })
         );
-        assert_eq!(parse("[#2]: 1,2").expect("root array"), json!([1, 2]));
-        assert_eq!(parse("42").expect("root primitive"), json!(42));
-        assert_eq!(parse("").expect("empty"), json!({}));
         assert_eq!(
-            parse("\"a\\\"b\": \"c\\nd\"").expect("escapes"),
+            parse("[#2]: 1,2").expect("a root array should parse"),
+            json!([1, 2])
+        );
+        assert_eq!(
+            parse("42").expect("a root primitive should parse"),
+            json!(42)
+        );
+        assert_eq!(
+            parse("").expect("an empty document should parse"),
+            json!({})
+        );
+        assert_eq!(
+            parse("\"a\\\"b\": \"c\\nd\"").expect("known escapes should parse"),
             json!({"a\"b": "c\nd"})
         );
     }
 
     #[test]
     fn a_ragged_row_is_refused_with_its_line() {
-        let refused = parse("items[2]{id,name}:\n  1,Widget\n  2\n").expect_err("ragged");
+        let refused = parse("items[2]{id,name}:\n  1,Widget\n  2\n")
+            .expect_err("a ragged row should be refused");
         assert_eq!(refused.line, 3);
         assert_eq!(refused.column, 3);
         assert!(
@@ -491,19 +520,19 @@ mod tests {
 
     #[test]
     fn a_count_that_does_not_match_a_bad_indent_or_a_bad_escape_is_refused() {
-        let few = parse("tags[3]: a,b").expect_err("too few");
+        let few = parse("tags[3]: a,b").expect_err("too few items should be refused");
         assert!(few.message.contains("declares 3 items, 2 found"), "{few}");
-        let many = parse("items[1]:\n  - a\n  - b").expect_err("too many");
+        let many = parse("items[1]:\n  - a\n  - b").expect_err("too many items should be refused");
         assert_eq!(many.line, 3);
-        let odd = parse("a:\n   b: 1").expect_err("odd indent");
+        let odd = parse("a:\n   b: 1").expect_err("an odd indent should be refused");
         assert_eq!((odd.line, odd.column), (2, 4));
-        let tab = parse("a:\n\tb: 1").expect_err("tab");
+        let tab = parse("a:\n\tb: 1").expect_err("a tab indent should be refused");
         assert_eq!(tab.line, 2);
-        let escape = parse("a: \"\\q\"").expect_err("escape");
+        let escape = parse("a: \"\\q\"").expect_err("an unknown escape should be refused");
         assert!(escape.message.contains("unknown escape"), "{escape}");
-        let stray = parse("a: 1\n  b: 2").expect_err("stray indent");
+        let stray = parse("a: 1\n  b: 2").expect_err("a stray indent should be refused");
         assert_eq!((stray.line, stray.column), (2, 3));
-        let open = parse("a: \"never").expect_err("open quote");
+        let open = parse("a: \"never").expect_err("an open quote should be refused");
         assert_eq!((open.line, open.column), (1, 4));
     }
 
@@ -524,7 +553,7 @@ mod tests {
             ("hello world", json!("hello world")),
         ] {
             assert_eq!(
-                parse(&format!("v: {text}")).expect("toon")["v"],
+                parse(&format!("v: {text}")).expect("the document should parse")["v"],
                 expected,
                 "{text}"
             );

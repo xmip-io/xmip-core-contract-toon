@@ -1,7 +1,8 @@
 //! The tokens of a TOON line: a key, a quoted or bare scalar, and the
 //! delimited values of a row or an inline array. The document walk is in
 //! `toon`; this file reads one piece of text at a time and says where it
-//! stopped.
+//! stopped. Each piece is a view of the line, and an offset is where a view
+//! begins in it.
 
 use serde_json::{Number, Value};
 
@@ -10,32 +11,36 @@ use crate::toon::{Line, Malformed, fail};
 /// `key` and what follows it, which starts with `:` or `[`.
 pub(crate) fn key<'a>(text: &'a str, line: Line<'_>) -> Result<(String, &'a str), Malformed> {
     if text.starts_with('"') {
-        let end =
-            closing_quote(text).ok_or_else(|| fail(line, 0, "the key's quote never closes"))?;
-        let key = unquote(&text[..=end]).map_err(|message| fail(line, 0, message))?;
-        let after = &text[end + 1..];
+        let (inner, after) =
+            quoted(text).ok_or_else(|| fail(line, 0, "the key's quote never closes"))?;
+        let key = unescape(inner, line, 0)?;
         return if after.starts_with([':', '[']) {
             Ok((key, after))
         } else {
-            Err(fail(line, end + 1, "expected : or [ after the key"))
+            Err(fail(
+                line,
+                offset_of(text, after),
+                "expected : or [ after the key",
+            ))
         };
     }
-    let end = text
+    let (key, after) = text
         .find([':', '['])
+        .and_then(|end| text.split_at_checked(end))
         .ok_or_else(|| fail(line, 0, "expected key: value"))?;
-    let key = text[..end].trim();
+    let key = key.trim();
     if key.is_empty() {
         return Err(fail(line, 0, "the key is empty"));
     }
-    Ok((key.to_string(), &text[end..]))
+    Ok((key.to_string(), after))
 }
 
 pub(crate) fn is_field(text: &str) -> bool {
     if text.starts_with('"') {
-        return closing_quote(text).is_some_and(|end| text[end + 1..].starts_with([':', '[']));
+        return quoted(text).is_some_and(|(_, after)| after.starts_with([':', '[']));
     }
-    text.find([':', '['])
-        .is_some_and(|end| !text[..end].trim().is_empty())
+    text.split_once([':', '['])
+        .is_some_and(|(key, _)| !key.trim().is_empty())
 }
 
 /// The index of the quote that closes the string starting at `text[0]`.
@@ -51,45 +56,61 @@ pub(crate) fn closing_quote(text: &str) -> Option<usize> {
     None
 }
 
-/// The text of a quoted string, escapes resolved.
-pub(crate) fn unquote(quoted: &str) -> Result<String, String> {
-    let inner = quoted
-        .strip_circumfix('"', '"')
-        .ok_or_else(|| "expected a quoted string".to_string())?;
+/// What lies between the quote `text` opens with and the quote that closes
+/// it, and what follows the closing quote; `None` where it never closes.
+fn quoted(text: &str) -> Option<(&str, &str)> {
+    let (opened, closed) = text.split_at_checked(closing_quote(text)?)?;
+    Some((opened.strip_prefix('"')?, closed.strip_prefix('"')?))
+}
+
+/// Where `rest`, a view that ends where `whole` does, begins in `whole`.
+pub(crate) const fn offset_of(whole: &str, rest: &str) -> usize {
+    whole.len().saturating_sub(rest.len())
+}
+
+/// `whole` up to where `rest`, a view that ends where it does, begins.
+pub(crate) fn before<'a>(whole: &'a str, rest: &str) -> &'a str {
+    whole.get(..offset_of(whole, rest)).unwrap_or_default()
+}
+
+/// The text of a quoted string, `inner` being what lies between its quotes,
+/// escapes resolved: each run up to a backslash is copied whole.
+///
+/// # Errors
+/// An escape TOON does not know, placed at `offset` on `line`.
+pub(crate) fn unescape(inner: &str, line: Line<'_>, offset: usize) -> Result<String, Malformed> {
     let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(character) = chars.next() {
-        if character != '\\' {
-            out.push(character);
-            continue;
-        }
+    let mut rest = inner;
+    while let Some((run, escaped)) = rest.split_once('\\') {
+        out.push_str(run);
+        let mut chars = escaped.chars();
         out.push(match chars.next() {
             Some('"') => '"',
             Some('\\') => '\\',
             Some('n') => '\n',
             Some('r') => '\r',
             Some('t') => '\t',
-            other => return Err(format!("unknown escape \\{}", other.unwrap_or(' '))),
+            other => {
+                let message = format!("unknown escape \\{}", other.unwrap_or(' '));
+                return Err(fail(line, offset, message));
+            }
         });
+        rest = chars.as_str();
     }
+    out.push_str(rest);
     Ok(out)
 }
 
 /// One value as written: quoted text, a keyword, a number, or bare text.
 pub(crate) fn primitive(text: &str, line: Line<'_>, offset: usize) -> Result<Value, Malformed> {
     if text.starts_with('"') {
-        let end =
-            closing_quote(text).ok_or_else(|| fail(line, offset, "the quote never closes"))?;
-        if !text[end + 1..].trim().is_empty() {
-            return Err(fail(
-                line,
-                offset + end + 1,
-                "content after the closing quote",
-            ));
+        let (inner, after) =
+            quoted(text).ok_or_else(|| fail(line, offset, "the quote never closes"))?;
+        if !after.trim().is_empty() {
+            let at = offset.saturating_add(offset_of(text, after));
+            return Err(fail(line, at, "content after the closing quote"));
         }
-        return unquote(&text[..=end])
-            .map(Value::String)
-            .map_err(|message| fail(line, offset, message));
+        return unescape(inner, line, offset).map(Value::String);
     }
     Ok(match text {
         "null" => Value::Null,
@@ -108,67 +129,65 @@ pub(crate) fn primitive(text: &str, line: Line<'_>, offset: usize) -> Result<Val
 
 /// The JSON number grammar, which is what an unquoted number must satisfy.
 pub(crate) fn is_number(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut at = usize::from(bytes.first() == Some(&b'-'));
-    let digits = |from: usize| {
-        bytes[from..]
-            .iter()
-            .take_while(|b| b.is_ascii_digit())
-            .count()
+    let rest = text.trim_prefix('-');
+    // One 0, or a digit from 1 to 9 and any digits after it.
+    let rest = if let Some(after) = rest.strip_prefix('0') {
+        after
+    } else if rest.starts_with(|c: char| c.is_ascii_digit()) {
+        rest.trim_start_matches(|c: char| c.is_ascii_digit())
+    } else {
+        return false;
     };
-    match bytes.get(at) {
-        Some(b'0') => at += 1,
-        Some(b'1'..=b'9') => at += digits(at),
-        _ => return false,
-    }
-    if bytes.get(at) == Some(&b'.') {
-        let fraction = digits(at + 1);
-        if fraction == 0 {
-            return false;
-        }
-        at += 1 + fraction;
-    }
-    if matches!(bytes.get(at), Some(b'e' | b'E')) {
-        at += 1;
-        if matches!(bytes.get(at), Some(b'+' | b'-')) {
-            at += 1;
-        }
-        let exponent = digits(at);
-        if exponent == 0 {
-            return false;
-        }
-        at += exponent;
-    }
-    at == bytes.len()
+    let rest = match rest.strip_prefix('.') {
+        Some(fraction) => match digits(fraction) {
+            Some(after) => after,
+            None => return false,
+        },
+        None => rest,
+    };
+    let rest = match rest.strip_prefix(['e', 'E']) {
+        Some(exponent) => match digits(exponent.trim_prefix(['+', '-'])) {
+            Some(after) => after,
+            None => return false,
+        },
+        None => rest,
+    };
+    rest.is_empty()
+}
+
+/// What follows the digits `text` opens with, where it opens with one.
+fn digits(text: &str) -> Option<&str> {
+    let after = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    (after.len() < text.len()).then_some(after)
 }
 
 /// The delimited values of an inline array or a table row.
 pub(crate) fn split(text: &str, delimiter: char, line: Line<'_>) -> Result<Vec<Value>, Malformed> {
     let mut values = Vec::new();
-    let mut at = 0;
+    let mut rest = text;
     loop {
-        let rest = &text[at..];
-        let skipped = rest.len() - rest.trim_start().len();
-        let start = at + skipped;
-        let rest = &text[start..];
-        let end = if rest.starts_with('"') {
-            let close =
-                closing_quote(rest).ok_or_else(|| fail(line, start, "the quote never closes"))?;
-            let after = rest[close + 1..].trim_start();
+        let value = rest.trim_start();
+        let start = offset_of(text, value);
+        // What follows the value: its delimiter and the values after it, or
+        // nothing.
+        let end = if value.starts_with('"') {
+            let (_, closed) =
+                quoted(value).ok_or_else(|| fail(line, start, "the quote never closes"))?;
+            let after = closed.trim_start();
             if !(after.is_empty() || after.starts_with(delimiter)) {
-                return Err(fail(
-                    line,
-                    start + close + 1,
-                    "content after the closing quote",
-                ));
+                let at = offset_of(text, closed);
+                return Err(fail(line, at, "content after the closing quote"));
             }
-            start + rest.len() - after.len()
+            after
         } else {
-            start + rest.find(delimiter).unwrap_or(rest.len())
+            value
+                .find(delimiter)
+                .and_then(|at| value.get(at..))
+                .unwrap_or_default()
         };
-        values.push(primitive(text[start..end].trim(), line, start)?);
-        match text[end..].strip_prefix(delimiter) {
-            Some(_) => at = end + delimiter.len_utf8(),
+        values.push(primitive(before(value, end).trim(), line, start)?);
+        match end.strip_prefix(delimiter) {
+            Some(next) => rest = next,
             None => return Ok(values),
         }
     }
