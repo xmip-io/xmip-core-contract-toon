@@ -196,7 +196,7 @@ impl ContractFactory for ToonFactory {
         let bytes = std::fs::read(reference).map_err(|error| {
             ContractError::new(format!("cannot read schema {reference}: {error}"))
         })?;
-        let schema = serde_json::from_slice::<Value>(&bytes).map_err(|error| {
+        let schema = contract::document::json(&bytes).map_err(|error| {
             ContractError::new(format!("schema {reference} is not valid JSON: {error}"))
         })?;
         Ok(Box::new(Toon::with_schema(&schema)?))

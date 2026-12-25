@@ -170,7 +170,11 @@ impl Header {
                         .and_then(|inner| unescape(inner, line, offset).ok())
                         .unwrap_or_else(|| name.to_string())
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            let mut seen = std::collections::HashSet::with_capacity(names.len());
+            if names.iter().any(|name| !seen.insert(name)) {
+                return Err(fail(line, offset, "duplicate table field"));
+            }
             fields = Some(names);
             rest = after;
         }
@@ -250,7 +254,9 @@ impl<'a> Parser<'a, '_> {
             }
             self.skip();
             let (key, value) = self.field(line.text, line, depth.saturating_add(1))?;
-            object.insert(key, value);
+            if object.insert(key, value).is_some() {
+                return Err(fail(line, 0, "duplicate object field"));
+            }
         }
         Ok(object)
     }
@@ -373,7 +379,11 @@ impl<'a> Parser<'a, '_> {
             let mut object = Map::new();
             object.insert(key, value);
             if self.peek().is_some_and(|next| next.depth >= fields_depth) {
-                object.extend(self.object(fields_depth)?);
+                for (field, child) in self.object(fields_depth)? {
+                    if object.insert(field, child).is_some() {
+                        return Err(fail(line, offset, "duplicate list item field"));
+                    }
+                }
             }
             return Ok(Value::Object(object));
         }
