@@ -161,19 +161,22 @@ fn digits(text: &str) -> Option<&str> {
     (after.len() < text.len()).then_some(after)
 }
 
-/// The delimited values of an inline array or a table row.
+/// The delimited values of an inline array or a table row, the whitespace
+/// about each taken off — a tab only where it does not delimit, so an empty
+/// value between two tabs is one.
 pub(crate) fn split(text: &str, delimiter: char, line: Line<'_>) -> Result<Vec<Value>, Malformed> {
     let mut values = Vec::new();
     let mut rest = text;
+    let blank = |c: char| c.is_whitespace() && c != delimiter;
     loop {
-        let value = rest.trim_start();
+        let value = rest.trim_start_matches(blank);
         let start = offset_of(text, value);
         // What follows the value: its delimiter and the values after it, or
         // nothing.
         let end = if value.starts_with('"') {
             let (_, closed) =
                 quoted(value).ok_or_else(|| fail(line, start, "the quote never closes"))?;
-            let after = closed.trim_start();
+            let after = closed.trim_start_matches(blank);
             if !(after.is_empty() || after.starts_with(delimiter)) {
                 let at = offset_of(text, closed);
                 return Err(fail(line, at, "content after the closing quote"));

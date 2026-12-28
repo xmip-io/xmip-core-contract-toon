@@ -17,7 +17,8 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use crate::token::{before, is_field, key, offset_of, primitive, split, unescape};
+use crate::header::Header;
+use crate::token::{is_field, key, offset_of, primitive, split};
 
 /// Where a document stopped being TOON, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +49,17 @@ pub(crate) struct Line<'a> {
     /// The text past the indentation, its column in the source counted from
     /// one.
     pub(crate) column: usize,
+    /// It keeps the tabs it ends with, each an empty value's where a tab
+    /// delimits, and one it opens with, which only such a row may.
     pub(crate) text: &'a str,
+}
+
+impl Line<'_> {
+    /// Whether it holds nothing but the tabs of a row whose values are all
+    /// empty: no line at all, but where such a row stands.
+    fn blank(&self) -> bool {
+        self.text.trim().is_empty()
+    }
 }
 
 pub(crate) fn fail(line: Line<'_>, offset: usize, message: impl Into<String>) -> Malformed {
@@ -87,22 +98,19 @@ pub fn parse(text: &str) -> Result<Value, Malformed> {
 fn lines(text: &str) -> Result<Vec<Line<'_>>, Malformed> {
     let mut out = Vec::new();
     for (number, raw) in (1usize..).zip(text.lines()) {
-        if raw.trim().is_empty() {
-            continue;
-        }
         let indented = raw.trim_start_matches(' ');
         let indent = offset_of(raw, indented);
-        let rest = indented.trim_end();
+        let rest = indented.trim_end_matches(|c: char| c.is_whitespace() && c != '\t');
+        if rest.is_empty() {
+            continue;
+        }
         let column = indent.saturating_add(1);
         let at = |message: &str| Malformed {
             line: number,
             column,
             message: message.to_string(),
         };
-        if rest.starts_with('\t') {
-            return Err(at("a tab in the indentation; TOON indents with spaces"));
-        }
-        if !indent.is_multiple_of(2) {
+        if !indent.is_multiple_of(2) && !rest.trim().is_empty() {
             return Err(at("the indentation is not a multiple of two spaces"));
         }
         out.push(Line {
@@ -115,83 +123,6 @@ fn lines(text: &str) -> Result<Vec<Line<'_>>, Malformed> {
     Ok(out)
 }
 
-/// An array header: `[N]`, `[#N]`, `[N|]`, `[N]{f1,f2}`, followed by `:`.
-struct Header {
-    count: usize,
-    delimiter: char,
-    fields: Option<Vec<String>>,
-}
-
-impl Header {
-    /// Read the header at the start of `text` and give back what follows the
-    /// colon, trimmed.
-    fn parse<'a>(
-        text: &'a str,
-        line: Line<'_>,
-        offset: usize,
-    ) -> Result<(Self, &'a str), Malformed> {
-        let inner = text
-            .strip_prefix('[')
-            .ok_or_else(|| fail(line, offset, "expected ["))?;
-        let inner = inner.trim_prefix('#');
-        let rest = inner.trim_start_matches(|c: char| c.is_ascii_digit());
-        let digits = before(inner, rest);
-        #[expect(
-            clippy::map_err_ignore,
-            reason = "no digits or too many, the refusal is the same: no length it can hold"
-        )]
-        let count: usize = digits.parse().map_err(|_| {
-            fail(
-                line,
-                offset.saturating_add(1),
-                "expected the array's length",
-            )
-        })?;
-        let (delimiter, rest) = ['\t', '|']
-            .into_iter()
-            .find_map(|delimiter| Some((delimiter, rest.strip_prefix(delimiter)?)))
-            .unwrap_or((',', rest));
-        let mut rest = rest.strip_prefix(']').ok_or_else(|| {
-            let at = offset.saturating_add(digits.len()).saturating_add(1);
-            fail(line, at, "expected ] after the length")
-        })?;
-        let mut fields = None;
-        if let Some(inside) = rest.strip_prefix('{') {
-            let (names, after) = inside
-                .split_once('}')
-                .ok_or_else(|| fail(line, offset, "the field list is not closed with }"))?;
-            // A quoted name with an escape TOON does not know is kept as
-            // written, quotes and all.
-            let names = names
-                .split(delimiter)
-                .map(str::trim)
-                .map(|name| {
-                    name.strip_circumfix('"', '"')
-                        .and_then(|inner| unescape(inner, line, offset).ok())
-                        .unwrap_or_else(|| name.to_string())
-                })
-                .collect::<Vec<_>>();
-            let mut seen = std::collections::HashSet::with_capacity(names.len());
-            if names.iter().any(|name| !seen.insert(name)) {
-                return Err(fail(line, offset, "duplicate table field"));
-            }
-            fields = Some(names);
-            rest = after;
-        }
-        let rest = rest
-            .strip_prefix(':')
-            .ok_or_else(|| fail(line, offset, "expected : after the array header"))?;
-        Ok((
-            Self {
-                count,
-                delimiter,
-                fields,
-            },
-            rest.trim(),
-        ))
-    }
-}
-
 struct Parser<'a, 'b> {
     lines: &'b [Line<'a>],
     at: usize,
@@ -199,16 +130,49 @@ struct Parser<'a, 'b> {
 
 impl<'a> Parser<'a, '_> {
     fn peek(&self) -> Option<Line<'a>> {
-        self.lines.get(self.at).copied()
+        let left = self.lines.get(self.at..)?;
+        left.iter().find(|line| !line.blank()).copied()
     }
 
     fn peek_at(&self, depth: usize) -> Option<Line<'a>> {
         self.peek().filter(|line| line.depth == depth)
     }
 
-    /// Past the line the parser is on.
-    const fn skip(&mut self) {
-        self.at = self.at.saturating_add(1);
+    /// Past the line [`Parser::peek`] gives.
+    ///
+    /// # Errors
+    /// It opens with a tab.
+    fn skip(&mut self) -> Result<(), Malformed> {
+        while let Some(line) = self.lines.get(self.at) {
+            self.at = self.at.saturating_add(1);
+            if line.blank() {
+                continue;
+            }
+            if line.text.starts_with('\t') {
+                let why = "a tab in the indentation; TOON indents with spaces";
+                return Err(fail(*line, 0, why));
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    /// The table row the parser is on at `depth`, and past it: where a tab
+    /// delimits, one that opens with an empty value or holds no other too.
+    fn row(&mut self, depth: usize, delimiter: char) -> Result<Option<Line<'a>>, Malformed> {
+        if let Some(line) = self.lines.get(self.at)
+            && line.depth == depth
+            && delimiter == '\t'
+            && line.text.contains(delimiter)
+        {
+            self.at = self.at.saturating_add(1);
+            return Ok(Some(*line));
+        }
+        let row = self.peek_at(depth);
+        if row.is_some() {
+            self.skip()?;
+        }
+        Ok(row)
     }
 
     /// Room for `count` items, one a line, but never more than the lines
@@ -225,18 +189,18 @@ impl<'a> Parser<'a, '_> {
             return Err(fail(first, 0, "the document starts indented"));
         }
         if first.text.starts_with('[') {
-            self.skip();
+            self.skip()?;
             let (header, inline) = Header::parse(first.text, first, 0)?;
             return self.array(&header, inline, first, 1);
         }
         if is_field(first.text) {
             return self.object(0).map(Value::Object);
         }
-        self.skip();
+        self.skip()?;
         if let Some(extra) = self.peek() {
             return Err(fail(extra, 0, "a root value takes one line"));
         }
-        primitive(first.text, first, 0)
+        primitive(first.text.trim_end(), first, 0)
     }
 
     /// The fields at `depth`, until the indentation goes back out.
@@ -252,7 +216,7 @@ impl<'a> Parser<'a, '_> {
             if line.depth > depth {
                 return Err(fail(line, 0, "unexpected indentation"));
             }
-            self.skip();
+            self.skip()?;
             let (key, value) = self.field(line.text, line, depth.saturating_add(1))?;
             if object.insert(key, value).is_some() {
                 return Err(fail(line, 0, "duplicate object field"));
@@ -303,13 +267,14 @@ impl<'a> Parser<'a, '_> {
             )
         };
         if let Some(fields) = &header.fields {
-            if !inline.is_empty() {
+            if !inline.trim().is_empty() {
                 return Err(fail(line, 0, "a table's rows go below its header"));
             }
             let mut rows = self.room(header.count);
             for _ in 0..header.count {
-                let row = self.peek_at(item_depth).ok_or_else(|| short(rows.len()))?;
-                self.skip();
+                let row = self
+                    .row(item_depth, header.delimiter)?
+                    .ok_or_else(|| short(rows.len()))?;
                 let values = split(row.text, header.delimiter, row)?;
                 if values.len() != fields.len() {
                     return Err(fail(
@@ -336,7 +301,7 @@ impl<'a> Parser<'a, '_> {
         let mut items = self.room(header.count);
         for _ in 0..header.count {
             let item = self.peek_at(item_depth).ok_or_else(|| short(items.len()))?;
-            self.skip();
+            self.skip()?;
             let body = item
                 .text
                 .strip_prefix('-')
@@ -387,7 +352,7 @@ impl<'a> Parser<'a, '_> {
             }
             return Ok(Value::Object(object));
         }
-        primitive(body, line, offset)
+        primitive(body.trim_end(), line, offset)
     }
 }
 
@@ -474,6 +439,33 @@ mod tests {
                 "total": 2
             })
         );
+    }
+
+    #[test]
+    fn an_empty_value_between_two_tabs_is_kept_wherever_it_stands() {
+        let text = "items[5\t]{a\tb\tc}:\n  1\t\t3\n  \t2\t3\n  1\t2\t\n  \t\t\n  \"x\" \t\t z \n\
+                    tags[4\t]: \ta\t\t\nlast: 1\t\n";
+        let value = parse(text).expect("the document should parse");
+        assert_eq!(
+            value,
+            json!({
+                "items": [
+                    {"a": 1, "b": "", "c": 3},
+                    {"a": "", "b": 2, "c": 3},
+                    {"a": 1, "b": 2, "c": ""},
+                    {"a": "", "b": "", "c": ""},
+                    {"a": "x", "b": "", "c": "z"}
+                ],
+                "tags": ["", "a", "", ""],
+                "last": 1
+            })
+        );
+        // Where a tab does not delimit, it is whitespace, and no row opens
+        // with one.
+        let commas = parse("items[1]{a,b}:\n  1\t,\t2\t\n\t\n").expect("tabs about values");
+        assert_eq!(commas, json!({"items": [{"a": 1, "b": 2}]}));
+        let opened = parse("items[1]{a,b}:\n  \t1,2").expect_err("a tab in the indentation");
+        assert_eq!((opened.line, opened.column), (2, 3));
     }
 
     #[test]

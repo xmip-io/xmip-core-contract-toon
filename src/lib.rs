@@ -24,6 +24,8 @@
 pub mod declaration;
 
 #[cfg(feature = "default")]
+mod header;
+#[cfg(feature = "default")]
 mod token;
 #[cfg(feature = "default")]
 pub mod toon;
