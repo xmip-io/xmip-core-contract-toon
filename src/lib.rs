@@ -48,7 +48,7 @@ use xcore::settings::Settings;
 pub use toon::{Malformed, parse};
 
 #[cfg(feature = "default")]
-const REPRESENTATION: &str = "application/toon";
+const REPRESENTATION: &str = codec::mime::TOON;
 
 /// The TOON contract, bare or bound to a JSON Schema.
 #[cfg(feature = "default")]
@@ -143,7 +143,7 @@ impl Contract for Toon {
 #[cfg(feature = "default")]
 fn is_toon_media_type(media_type: &str) -> bool {
     let essence = contract::media::essence(media_type);
-    essence.eq_ignore_ascii_case("application/toon")
+    essence.eq_ignore_ascii_case(codec::mime::TOON)
         || essence.eq_ignore_ascii_case("text/toon")
         || essence.ends_with("+toon")
 }
@@ -296,9 +296,9 @@ mod tests {
             bare.identify(&stream(text, media))
                 .expect("the Stream should be looked at")
         };
-        assert!(is("x", Some("application/toon")));
+        assert!(is("x", Some(codec::mime::TOON)));
         assert!(is("x", Some("text/toon; charset=utf-8")));
-        assert!(!is("a[1]: b", Some("application/yaml")));
+        assert!(!is("a[1]: b", Some(codec::mime::YAML)));
         assert!(is("tags[3]: a,b,c", None));
         assert!(is("  items[#2|]{id|name}:", None));
         assert!(is("[2]: 1,2", None));
