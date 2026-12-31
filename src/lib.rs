@@ -40,7 +40,7 @@ use contract_json_schema::schema::Schema;
 #[cfg(feature = "default")]
 use serde_json::Value;
 #[cfg(feature = "default")]
-use stream::Stream;
+use stream::XmipStream;
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
 
@@ -112,14 +112,14 @@ impl Contract for Toon {
         &self.descriptor
     }
 
-    fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
+    fn identify(&self, stream: &XmipStream) -> Result<bool, ContractError> {
         if let Some(media_type) = stream.media_type() {
             return Ok(is_toon_media_type(media_type));
         }
         Ok(contract::text(stream)?.is_ok_and(looks_like_toon))
     }
 
-    fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
+    fn validate(&self, stream: &XmipStream) -> Result<ValidationResult, ContractError> {
         let text = contract::text(stream)?
             .map_err(|error| ContractError::new(format!("not UTF-8 text: {error}")))?;
         let instance = match parse(text) {
@@ -210,7 +210,7 @@ mod tests {
     use super::*;
     use contract::fixture::stream_as as stream;
     use serde_json::json;
-    use xcore::StreamId;
+    use xcore::XmipStreamId;
 
     fn order_schema() -> Value {
         json!({
@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(ragged.issues[0].code, "malformed");
         assert_eq!(ragged.issues[0].path.as_deref(), Some("line 3 column 3"));
         assert!(ragged.issues[0].message.contains("the row has 1 values"));
-        let bytes = Stream::new(StreamId::new(2), vec![0xff, 0xfe], None);
+        let bytes = XmipStream::new(XmipStreamId::new(2), vec![0xff, 0xfe], None);
         assert!(
             bare.validate(&bytes).is_err(),
             "not text is an error, not an issue"
