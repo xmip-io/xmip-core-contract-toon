@@ -40,7 +40,7 @@ use contract_json_schema::schema::Schema;
 #[cfg(feature = "default")]
 use serde_json::Value;
 #[cfg(feature = "default")]
-use stream::XmipStream;
+use stream::BaseStream;
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
 
@@ -112,14 +112,14 @@ impl Contract for Toon {
         &self.descriptor
     }
 
-    fn identify(&self, stream: &XmipStream) -> Result<bool, ContractError> {
+    fn identify(&self, stream: &BaseStream) -> Result<bool, ContractError> {
         if let Some(media_type) = stream.media_type() {
             return Ok(is_toon_media_type(media_type));
         }
         Ok(contract::text(stream)?.is_ok_and(looks_like_toon))
     }
 
-    fn validate(&self, stream: &XmipStream) -> Result<ValidationResult, ContractError> {
+    fn validate(&self, stream: &BaseStream) -> Result<ValidationResult, ContractError> {
         let text = contract::text(stream)?
             .map_err(|error| ContractError::new(format!("not UTF-8 text: {error}")))?;
         let instance = match parse(text) {
@@ -210,6 +210,7 @@ mod tests {
     use super::*;
     use contract::fixture::stream_as as stream;
     use serde_json::json;
+    use stream::XmipStream;
     use xcore::XmipStreamId;
 
     fn order_schema() -> Value {
